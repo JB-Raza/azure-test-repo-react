@@ -23,14 +23,11 @@ const PAYLOADS = [
 ]
 
 const INTENSITY_PRESETS = {
-  low: {
-    label: 'Low',
+  easy: {
+    label: 'Easy',
     workers: 1,
     matrixSize: 128,
-    primeLimit: 120000,
-    memoryMb: 8,
-    hashRounds: 1500000,
-    workerCooldownMs: 300,
+    workerCooldownMs: 350,
     fetchIntervalMs: 1500,
     fetchTargets: ['/payloads/payload-256kb.json'],
   },
@@ -38,21 +35,15 @@ const INTENSITY_PRESETS = {
     label: 'Medium',
     workers: 2,
     matrixSize: 192,
-    primeLimit: 250000,
-    memoryMb: 24,
-    hashRounds: 3500000,
-    workerCooldownMs: 120,
+    workerCooldownMs: 100,
     fetchIntervalMs: 900,
     fetchTargets: ['/payloads/payload-256kb.json', '/payloads/payload-1mb.json'],
   },
-  high: {
-    label: 'High',
+  hard: {
+    label: 'Hard',
     workers: 4,
     matrixSize: 256,
-    primeLimit: 450000,
-    memoryMb: 48,
-    hashRounds: 6000000,
-    workerCooldownMs: 40,
+    workerCooldownMs: 0,
     fetchIntervalMs: 450,
     fetchTargets: [
       '/payloads/payload-256kb.json',
@@ -62,18 +53,63 @@ const INTENSITY_PRESETS = {
   },
 }
 
+function getRuntimeIdentity() {
+  if (typeof window === 'undefined') {
+    return { regionName: 'Local', vmName: 'Dev-VM' }
+  }
+  const cfg = window.__APP_CONFIG__ || {}
+  const regionName =
+    typeof cfg.REGION_NAME === 'string' && cfg.REGION_NAME.trim()
+      ? cfg.REGION_NAME.trim()
+      : 'Local'
+  const vmName =
+    typeof cfg.VM_NAME === 'string' && cfg.VM_NAME.trim() ? cfg.VM_NAME.trim() : 'Dev-VM'
+  return { regionName, vmName }
+}
+
+function getRegionTheme(regionName) {
+  const normalized = regionName.toLowerCase()
+  if (normalized === 'local') return 'region-local'
+  if (normalized.includes('east') || normalized.includes('us') || normalized.includes('1')) {
+    return 'region-primary'
+  }
+  if (normalized.includes('west') || normalized.includes('europe') || normalized.includes('2')) {
+    return 'region-secondary'
+  }
+  let hash = 0
+  for (let i = 0; i < normalized.length; i++) {
+    hash = (hash * 31 + normalized.charCodeAt(i)) % 2
+  }
+  return hash === 0 ? 'region-primary' : 'region-secondary'
+}
+
+function getInitialLoadTime() {
+  const now = new Date()
+  return {
+    local: now.toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }),
+    iso: now.toISOString(),
+  }
+}
+
 function getInitialConfig() {
   if (typeof window === 'undefined') {
     return { autoStart: true, intensity: 'medium', mode: 'both' }
   }
   const params = new URLSearchParams(window.location.search)
   const autoParam = params.get('auto')
-  const intensityParam = params.get('intensity')
+  const rawIntensity = params.get('intensity')
+  const intensityAliases = { low: 'easy', high: 'hard' }
+  const mappedIntensity = intensityAliases[rawIntensity] || rawIntensity
   const modeParam = params.get('mode')
 
   return {
     autoStart: autoParam !== '0' && autoParam !== 'false',
-    intensity: intensityParam && INTENSITY_PRESETS[intensityParam] ? intensityParam : 'medium',
+    intensity:
+      mappedIntensity && INTENSITY_PRESETS[mappedIntensity] ? mappedIntensity : 'medium',
     mode: ['both', 'compute', 'network'].includes(modeParam) ? modeParam : 'both',
   }
 }
@@ -90,9 +126,7 @@ const INITIAL_COMPUTE = {
   lastDurationMs: 0,
   avgDurationMs: 0,
   totalDurationMs: 0,
-  primesFound: 0,
   lastChecksum: 0,
-  allocatedMb: 0,
 }
 
 const INITIAL_NETWORK = {
@@ -107,6 +141,8 @@ const INITIAL_NETWORK = {
 }
 
 function App() {
+  const [runtimeIdentity] = useState(getRuntimeIdentity)
+  const [loadedAt] = useState(getInitialLoadTime)
   const [initialConfig] = useState(getInitialConfig)
   const [isRunning, setIsRunning] = useState(initialConfig.autoStart)
   const [intensity, setIntensity] = useState(initialConfig.intensity)
@@ -118,7 +154,6 @@ function App() {
 
   const batchSeqRef = useRef(0)
   const requestSeqRef = useRef(0)
-  const burstAbortRef = useRef(null)
 
   const preset = INTENSITY_PRESETS[intensity]
   const computeActive = isRunning && mode !== 'network'
@@ -200,9 +235,6 @@ function App() {
       worker.postMessage({
         batchId,
         matrixSize: preset.matrixSize,
-        primeLimit: preset.primeLimit,
-        memoryMb: preset.memoryMb,
-        hashRounds: preset.hashRounds,
       })
     }
 
@@ -214,7 +246,7 @@ function App() {
 
       worker.onmessage = (event) => {
         if (disposed) return
-        const { durationMs, primeCount, checksum, allocatedMb } = event.data
+        const { durationMs, checksum } = event.data
 
         setComputeStats((prev) => {
           const batches = prev.batches + 1
@@ -224,14 +256,16 @@ function App() {
             lastDurationMs: durationMs,
             totalDurationMs,
             avgDurationMs: Math.round(totalDurationMs / batches),
-            primesFound: primeCount,
             lastChecksum: checksum,
-            allocatedMb: allocatedMb * preset.workers,
           }
         })
 
-        const timerId = setTimeout(() => scheduleBatch(worker), preset.workerCooldownMs)
-        timers.push(timerId)
+        if (preset.workerCooldownMs === 0) {
+          scheduleBatch(worker)
+        } else {
+          const timerId = setTimeout(() => scheduleBatch(worker), preset.workerCooldownMs)
+          timers.push(timerId)
+        }
       }
 
       workers.push(worker)
@@ -270,55 +304,6 @@ function App() {
     }
   }, [networkActive, preset, executeFetchTargets])
 
-  useEffect(() => {
-    return () => {
-      if (burstAbortRef.current) {
-        burstAbortRef.current.abort()
-      }
-    }
-  }, [])
-
-  const handleSingleBurst = () => {
-    if (mode !== 'network') {
-      const worker = new Worker(
-        new URL('./workers/heavyCompute.worker.js', import.meta.url),
-        { type: 'module' },
-      )
-      const batchId = ++batchSeqRef.current
-      worker.onmessage = (event) => {
-        const { durationMs, primeCount, checksum, allocatedMb } = event.data
-        setComputeStats((prev) => {
-          const batches = prev.batches + 1
-          const totalDurationMs = prev.totalDurationMs + durationMs
-          return {
-            batches,
-            lastDurationMs: durationMs,
-            totalDurationMs,
-            avgDurationMs: Math.round(totalDurationMs / batches),
-            primesFound: primeCount,
-            lastChecksum: checksum,
-            allocatedMb,
-          }
-        })
-        worker.terminate()
-      }
-      worker.postMessage({
-        batchId,
-        matrixSize: preset.matrixSize,
-        primeLimit: preset.primeLimit,
-        memoryMb: preset.memoryMb,
-        hashRounds: preset.hashRounds,
-      })
-    }
-
-    if (mode !== 'compute') {
-      if (burstAbortRef.current) burstAbortRef.current.abort()
-      const controller = new AbortController()
-      burstAbortRef.current = controller
-      executeFetchTargets(preset.fetchTargets, controller.signal)
-    }
-  }
-
   const handleReset = () => {
     setComputeStats(INITIAL_COMPUTE)
     setNetworkStats(INITIAL_NETWORK)
@@ -335,11 +320,53 @@ function App() {
     }
   }
 
+  const handleReloadRouting = () => {
+    window.location.reload()
+  }
+
+  const regionTheme = getRegionTheme(runtimeIdentity.regionName)
+
   return (
     <div className="app-shell">
+      <section className={`identity-banner ${regionTheme}`} aria-label="Runtime Region and VM Identity">
+        <div className="identity-header">
+          <div className="identity-title-wrap">
+            <span className="identity-kicker">LIVE INSTANCE IDENTITY (RUNTIME CONFIG)</span>
+            <span className="identity-sub">
+              Served without build-time env baking • Refresh to test Load Balancer &amp; Front Door routing
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-reload"
+            onClick={handleReloadRouting}
+          >
+            Reload / Test Routing
+          </button>
+        </div>
+
+        <div className="identity-cards">
+          <div className="identity-card">
+            <span className="identity-label">Active Region</span>
+            <strong className="identity-value">{runtimeIdentity.regionName}</strong>
+          </div>
+          <div className="identity-card">
+            <span className="identity-label">Active VM / Instance</span>
+            <strong className="identity-value">{runtimeIdentity.vmName}</strong>
+          </div>
+          <div className="identity-card">
+            <span className="identity-label">Page Load Timestamp</span>
+            <strong className="identity-value identity-time" title={loadedAt.iso}>
+              {loadedAt.local}
+            </strong>
+            <span className="identity-iso">{loadedAt.iso}</span>
+          </div>
+        </div>
+      </section>
+
       <header className="topbar">
         <div>
-          <span className="eyebrow">Frontend-Only SPA • Azure App Service Autoscale Lab</span>
+          <span className="eyebrow">Frontend-Only SPA • Multi-Region Routing &amp; Autoscale Lab</span>
           <h1>Azure Load &amp; Stress Generator</h1>
           <p className="subtitle">
             Automatically runs heavy browser compute (Web Workers) and continuous static-asset
@@ -361,22 +388,21 @@ function App() {
           >
             {isRunning ? 'Pause Auto-Load' : 'Resume Auto-Load'}
           </button>
-          <button type="button" className="btn btn-secondary" onClick={handleSingleBurst}>
-            Trigger Single Burst
-          </button>
           <button type="button" className="btn btn-ghost" onClick={handleReset}>
             Reset Stats
           </button>
         </div>
 
         <div className="selectors">
-          <div className="segmented">
-            <span className="seg-label">Intensity</span>
+          <div className="segmented" role="group" aria-label="CPU Load Tier">
+            <span className="seg-label">CPU Tier</span>
             {Object.entries(INTENSITY_PRESETS).map(([key, cfg]) => (
               <button
                 key={key}
                 type="button"
-                className={intensity === key ? 'seg-btn active' : 'seg-btn'}
+                className={
+                  intensity === key ? `seg-btn active tier-${key}` : `seg-btn tier-${key}`
+                }
                 onClick={() => setIntensity(key)}
               >
                 {cfg.label}
@@ -388,7 +414,7 @@ function App() {
             <span className="seg-label">Workload</span>
             {[
               { id: 'both', label: 'Both' },
-              { id: 'compute', label: 'CPU / Mem' },
+              { id: 'compute', label: 'CPU Only' },
               { id: 'network', label: 'HTTP Traffic' },
             ].map((item) => (
               <button
@@ -407,38 +433,39 @@ function App() {
       <main className="grid">
         <section className="panel">
           <div className="panel-header">
-            <h2>Browser Compute Load</h2>
+            <h2>Continuous CPU Load ({preset.label})</h2>
             <span className={`badge ${computeActive ? 'badge-on' : 'badge-off'}`}>
-              {computeActive ? `${preset.workers} Worker(s) Running` : 'Idle'}
+              {computeActive
+                ? `${preset.workers} Worker(s) • ${preset.workerCooldownMs === 0 ? 'Continuous' : `${preset.workerCooldownMs}ms gap`}`
+                : 'Idle'}
             </span>
           </div>
           <p className="panel-desc">
-            Runs {preset.matrixSize}×{preset.matrixSize} matrix multiplication, prime sieving,
-            hashing, and memory allocation in background Web Workers.
+            Runs a single continuous {preset.matrixSize}×{preset.matrixSize} Float64 matrix
+            multiplication loop in background Web Workers—stepping up load from{' '}
+            <strong>Easy</strong> to continuous high CPU on <strong>Hard</strong>.
           </p>
 
           <div className="stats-grid">
             <div className="stat-box">
-              <span className="stat-label">Batches Completed</span>
+              <span className="stat-label">Iterations Completed</span>
               <strong className="stat-value">{computeStats.batches.toLocaleString()}</strong>
             </div>
             <div className="stat-box">
-              <span className="stat-label">Last / Avg Batch</span>
+              <span className="stat-label">Last / Avg Duration</span>
               <strong className="stat-value">
                 {computeStats.lastDurationMs} ms / {computeStats.avgDurationMs} ms
               </strong>
             </div>
             <div className="stat-box">
-              <span className="stat-label">Worker Memory</span>
+              <span className="stat-label">Matrix Workload</span>
               <strong className="stat-value">
-                {computeActive ? computeStats.allocatedMb : 0} MB
+                {preset.matrixSize}×{preset.matrixSize} ({preset.workers}×)
               </strong>
             </div>
             <div className="stat-box">
-              <span className="stat-label">Primes / Checksum</span>
-              <strong className="stat-value">
-                {computeStats.primesFound.toLocaleString()} / {computeStats.lastChecksum}
-              </strong>
+              <span className="stat-label">Last Checksum</span>
+              <strong className="stat-value">{computeStats.lastChecksum}</strong>
             </div>
           </div>
         </section>

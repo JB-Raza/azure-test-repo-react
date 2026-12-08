@@ -1,21 +1,5 @@
-// Web Worker that executes CPU-intensive matrix multiplication, prime counting,
-// iterative hashing, and memory page touches without freezing the main UI thread.
-
-let memoryBuffer = null
-
-function countPrimesUpTo(limit) {
-  const sieve = new Uint8Array(limit + 1)
-  let count = 0
-  for (let i = 2; i <= limit; i++) {
-    if (sieve[i] === 0) {
-      count++
-      for (let j = i * i; j <= limit; j += i) {
-        sieve[j] = 1
-      }
-    }
-  }
-  return count
-}
+// Web Worker executing a single continuous CPU-heavy calculation:
+// dense Float64 matrix multiplication (O(N^3) multiply-add operations).
 
 function multiplyMatrices(size) {
   const len = size * size
@@ -46,49 +30,16 @@ function multiplyMatrices(size) {
   return checksum
 }
 
-function touchMemoryBuffer(targetMb) {
-  const targetBytes = targetMb * 1024 * 1024
-  const targetFloats = Math.floor(targetBytes / 8)
-  if (!memoryBuffer || memoryBuffer.length !== targetFloats) {
-    memoryBuffer = new Float64Array(targetFloats)
-  }
-
-  // Stride across 4KB memory pages (512 float64 values) so pages stay resident.
-  let sum = 0
-  for (let i = 0; i < memoryBuffer.length; i += 512) {
-    const val = ((i * 13) % 1000) * 0.5
-    memoryBuffer[i] = val
-    sum += val
-  }
-  return sum
-}
-
-async function runHashRounds(rounds) {
-  let acc = 0x811c9dc5
-  for (let r = 0; r < rounds; r++) {
-    acc ^= r + 0x9e3779b9
-    acc = Math.imul(acc, 0x01000193)
-    acc ^= acc >>> 16
-  }
-  return acc >>> 0
-}
-
-self.onmessage = async (event) => {
-  const { batchId, matrixSize, primeLimit, memoryMb, hashRounds } = event.data
+self.onmessage = (event) => {
+  const { batchId, matrixSize } = event.data
   const startedAt = performance.now()
 
-  const primeCount = countPrimesUpTo(primeLimit)
-  const matrixChecksum = multiplyMatrices(matrixSize)
-  const memorySum = touchMemoryBuffer(memoryMb)
-  const hashDigest = await runHashRounds(hashRounds)
-
+  const checksum = multiplyMatrices(matrixSize)
   const durationMs = Math.round(performance.now() - startedAt)
 
   self.postMessage({
     batchId,
     durationMs,
-    primeCount,
-    checksum: Number((matrixChecksum + (memorySum % 100) + (hashDigest % 100)).toFixed(2)),
-    allocatedMb: memoryMb,
+    checksum: Number(checksum.toFixed(2)),
   })
 }

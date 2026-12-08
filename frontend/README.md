@@ -1,26 +1,23 @@
-# Azure Autoscale Load Generator (Frontend-Only SPA)
+# Azure Multi-Region Routing & Autoscale Load Generator (Frontend-Only SPA)
 
-A simple React + Vite Single Page Application designed to help you test **Azure App Service** autoscaling under synthetic traffic.
+A React + Vite Single Page Application designed to deploy **identically** across multiple VMs/regions behind **Azure Load Balancers** and **Azure Front Door**, as well as test **Azure App Service / VM** autoscaling under synthetic traffic.
 
-## What It Does on Page Load
+## Key Features
 
-As soon as a browser or synthetic visitor opens the app, it automatically runs:
-
-1. **Browser Compute Load (Web Workers):**
-   - Multiplies `Float64Array` matrices (`128x128` to `256x256`)
-   - Computes prime sieves and iterative hashes
-   - Allocates and touches resident memory buffers (`8 MB` to `48 MB` per worker)
-2. **Azure App Service HTTP & Bandwidth Traffic:**
-   - Continuously fetches uncached static payloads from `public/payloads/`:
+1. **Runtime Region & VM Identity Banner (`/runtime-config.js`)**
+   - Loads `/runtime-config.js` synchronously in `index.html` before the React bundle so the exact same image/build can run on every VM without rebuilding per environment.
+   - Displays **Active Region**, **Active VM / Instance**, **Page Load Timestamp**, and a **Reload / Test Routing** button at the top of the page.
+   - Defaults to `REGION_NAME: "Local"` and `VM_NAME: "Dev-VM"` when running locally.
+2. **Clean Health Probe Support (`/` and `/healthz`)**
+   - `nginx.conf` serves `/healthz` with `200 OK` (`healthy`) and `/` via `index.html` with `200 OK` and no client-side redirects.
+   - `Cache-Control: no-store` is set on `/index.html`, `/runtime-config.js`, and `/payloads/*` so every browser refresh hits the live backend and reveals which VM/region answered.
+3. **Continuous CPU Load Tiers (`Easy` / `Medium` / `Hard`) & HTTP Traffic Generator**
+   - Runs one continuous `Float64Array` matrix multiplication calculation in background Web Workers, stepping up from `Easy` (1 worker, 128×128, 350ms gap) and `Medium` (2 workers, 192×192, 100ms gap) to `Hard` (4 workers, 256×256, 0ms gap — continuous high CPU load).
+   - Continuously fetches uncached static payloads from `/payloads/`:
      - `/payloads/payload-256kb.json` (~256 KB)
      - `/payloads/payload-1mb.json` (~1 MB)
      - `/payloads/payload-2mb.bin` (~2 MB)
-
-You can also customize startup behavior via URL query parameters:
-- `?auto=1&intensity=high&mode=both`
-- `auto`: `1` (default) or `0`
-- `intensity`: `low`, `medium` (default), or `high`
-- `mode`: `both` (default), `compute`, or `network`
+   - Supports URL query parameters: `?auto=1&intensity=hard&mode=both` (`auto`: `1|0`, `intensity`: `easy|medium|hard`, `mode`: `both|compute|network`).
 
 ## Local Development & Build
 
@@ -30,28 +27,64 @@ npm run dev
 npm run build
 ```
 
-The production static bundle is generated in `dist/`.
+## Multi-Region 4-VM Deployment (Docker)
 
-## Deploying to Azure App Service
+Build one identical Docker image and push it to your registry (or build on each VM):
 
-### Option A: Linux App Service (Node / Static)
-1. Run `npm run build`.
-2. Deploy the contents of `dist/` to your Azure App Service (via Azure CLI `az webapp deploy`, VS Code Azure extension, or GitHub Actions).
-3. In Azure Portal → **Configuration** → **General settings** → **Startup Command**, set:
-   ```bash
-   pm2 serve /home/site/wwwroot --no-daemon --spa
-   ```
+```bash
+docker build -f dockerfile -t scaling-app:v1 .
+```
 
-### Option B: Windows App Service
-1. Run `npm run build`.
-2. Deploy the contents of `dist/` (which automatically includes `web.config` from `public/`).
+At container startup, `docker-entrypoint.sh` generates `/usr/share/nginx/html/runtime-config.js` from `REGION_NAME` and `VM_NAME` before starting Nginx. Run the same image with different environment variables on each of your 4 VMs:
 
-## Testing Autoscaling in Azure Portal
+**Region 1 — East US:**
+```bash
+# VM 1 (East US)
+docker run -d --name scaling-app --restart unless-stopped -p 80:80 \
+  -e REGION_NAME="East US" \
+  -e VM_NAME="vm-eastus-1" \
+  scaling-app:v1
 
-- **Important note:** Client-side React JavaScript runs in the visitor's browser, while HTTP requests for HTML/JS/payloads hit your **Azure App Service**.
-- When configuring **Scale out (App Service plan)** autoscale rules for a static SPA, use metrics such as:
-  - `Requests` (Total HTTP requests)
-  - `Data Out` (Bandwidth served by App Service)
-  - `HttpQueueLength`
-  - `AverageResponseTime`
-- In **Azure Load Testing**, you can point JMeter/HTTP tests directly at `/` and `/payloads/payload-1mb.json` or `/payloads/payload-2mb.bin`, or run browser-based tests against `?auto=1&intensity=high`.
+# VM 2 (East US)
+docker run -d --name scaling-app --restart unless-stopped -p 80:80 \
+  -e REGION_NAME="East US" \
+  -e VM_NAME="vm-eastus-2" \
+  scaling-app:v1
+```
+
+**Region 2 — West Europe:**
+```bash
+# VM 3 (West Europe)
+docker run -d --name scaling-app --restart unless-stopped -p 80:80 \
+  -e REGION_NAME="West Europe" \
+  -e VM_NAME="vm-westeurope-1" \
+  scaling-app:v1
+
+# VM 4 (West Europe)
+docker run -d --name scaling-app --restart unless-stopped -p 80:80 \
+  -e REGION_NAME="West Europe" \
+  -e VM_NAME="vm-westeurope-2" \
+  scaling-app:v1
+```
+
+## Multi-Region 4-VM Deployment (Static Nginx Without Docker)
+
+1. Copy the built `dist/` files to `/var/www/html` (or `/usr/share/nginx/html`) and install `nginx.conf` as your site config.
+2. On each VM, overwrite `runtime-config.js` directly in the web root:
+
+```bash
+cat <<'EOF' | sudo tee /usr/share/nginx/html/runtime-config.js
+window.__APP_CONFIG__ = {
+  REGION_NAME: "East US",
+  VM_NAME: "vm-eastus-1"
+};
+EOF
+```
+
+*(Repeat on VMs 2–4 with their respective `REGION_NAME` and `VM_NAME`.)*
+
+## Azure Load Balancer & Azure Front Door Probe Settings
+
+- **Health Probe Protocol:** HTTP (`80`)
+- **Health Probe Path:** `/healthz` (returns HTTP `200 OK` with `healthy`) or `/` (returns HTTP `200 OK`)
+- **Testing Failover:** Stop Nginx / the container on both VMs in Region 1 (or disable the origin group), then click **Reload / Test Routing** in the UI to verify Azure Front Door routes traffic to Region 2.
